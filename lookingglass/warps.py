@@ -57,6 +57,7 @@ def lpw_sample(img: torch.Tensor, uv: torch.Tensor, levels: int = 5,
     """
     if img.ndim == 3:
         img = img.unsqueeze(0)
+    uv = uv.to(img.device)   # grids are built on the CPU; follow the image (cpu / cuda)
     c = img.shape[1]
     gp = gaussian_pyramid(img, levels)
     n = len(gp)
@@ -102,13 +103,15 @@ class View:
         """Map an image generated for this view into the canonical frame."""
         if self.exact_to is not None:
             return self.exact_to(img)
-        return lpw_sample(img, self.uv_to_canonical(img.shape[-2], img.shape[-1]), self.levels)
+        uv = self.uv_to_canonical(img.shape[-2], img.shape[-1]).to(img.device)
+        return lpw_sample(img, uv, self.levels)
 
     def from_canonical(self, img: torch.Tensor) -> torch.Tensor:
         """Map a canonical image into this view's frame."""
         if self.exact_from is not None:
             return self.exact_from(img)
-        return lpw_sample(img, self.uv_from_canonical(img.shape[-2], img.shape[-1]), self.levels)
+        uv = self.uv_from_canonical(img.shape[-2], img.shape[-1]).to(img.device)
+        return lpw_sample(img, uv, self.levels)
 
     def coverage(self, h: int, w: int, device="cpu") -> torch.Tensor:
         """(1, 1, H, W) mask of canonical pixels covered by this view."""

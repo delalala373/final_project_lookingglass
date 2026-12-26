@@ -83,7 +83,8 @@ def _set_levels(views: List[View], levels: int):
 
 # --------------------------------------------------------------------------- #
 # Main loop
-# --------------------------------------------------------------------------- @
+# --------------------------------------------------------------------------- #
+@torch.no_grad()   # inference only: without this autograd caches every activation and OOMs the GPU
 def generate(backend, prompts: Sequence[str], views: Optional[Sequence[View]] = None,
              config: Optional[SamplingConfig] = None, size: int = 1024,
              negative_prompt: str = "", callback=None, verbose: bool = True) -> GenerationResult:
@@ -113,8 +114,14 @@ def generate(backend, prompts: Sequence[str], views: Optional[Sequence[View]] = 
     sigmas = sd3_sigmas(cfg.num_steps, dev)
     sigma_end = sigmas[-1]
 
-    # text conditions (one per view; uncond shared)
+    # text conditions (one per view; uncond shared). The text encoders are only needed
+    # here, so a backend may keep them off the GPU and free them afterwards.
     emb = [backend.encode_prompt(p, negative_prompt) for p in prompts]
+    if hasattr(backend, "prepare_for_sampling"):
+        backend.prepare_for_sampling()
+    emb = [{k: v.to(dev) for k, v in e.items()} for e in emb]
+    if verbose:
+        print("[ok] prompts encoded")
 
     # shared initial noise -> every view starts from the same canvas noise
     vae_scale = getattr(backend, "vae_scale_factor", 8)
@@ -211,37 +218,74 @@ def generate(backend, prompts: Sequence[str], views: Optional[Sequence[View]] = 
 class SD3Backend:
     """Wraps a ``diffusers.StableDiffusion3Pipeline`` without modifying its code."""
 
-    def __init__(self, pipe, dtype=torch.bfloat16):
+    def __init__(self, pipe, dtype=torch.bfloat16, device="cuda"):
         self.pipe = pipe
         self.dtype = dtype
-        self.device = pipe.device
+        self.target_device = torch.device(device) if isinstance(device, str) else device
+        self.cpu_offload = False
         self.vae_scale_factor = 8
         self.guidance = 4.5
-        self.latent_channels = pipe.transformer.config.in_channels // 4
+        # SD 3 Large packs 2x2 latent patches (in_channels = 64), SD 3.5 Medium uses
+        # in_channels = 16 -> read the channel count from the VAE instead of deriving it.
+        self.latent_channels = getattr(pipe.vae.config, "latent_channels", 16)
+
+    @property
+    def device(self):
+        """Device used for latents / transformer / VAE (differs from the text encoders')."""
+        return self.target_device
 
     @staticmethod
     def from_pretrained(model_id: str = "stabilityai/stable-diffusion-3.5-medium",
                         dtype=torch.bfloat16, device: str = "cuda", cpu_offload: bool = False):
         from diffusers import StableDiffusion3Pipeline
+        # Load on CPU. The text encoders run on CPU (prompt encoding happens once per run),
+        # only the transformer and VAE are moved to the GPU afterwards (see prepare_for_sampling).
         pipe = StableDiffusion3Pipeline.from_pretrained(model_id, torch_dtype=dtype)
+        backend = SD3Backend(pipe, dtype, device)
         if cpu_offload:
             pipe.enable_model_cpu_offload()
-        else:
-            pipe.to(device)
-        return SD3Backend(pipe, dtype)
+            backend.cpu_offload = True
+        return backend
+
+    def prepare_for_sampling(self):
+        """Called once after all prompts are encoded: free the text encoders, move the
+        denoiser and VAE to the target device. Saves ~11 GB of VRAM on small GPUs."""
+        if self.cpu_offload:
+            return
+        for name in ("text_encoder", "text_encoder_2", "text_encoder_3"):
+            m = getattr(self.pipe, name, None)
+            if m is not None and not hasattr(m, "_hf_hook"):
+                m.to("cpu")
+        self.pipe.transformer.to(self.target_device)
+        self.pipe.vae.to(self.target_device)
+        torch.cuda.empty_cache()
+        print(f"[mem] transformer + VAE on {self.target_device}: "
+              f"{torch.cuda.memory_allocated() / 1e9:.2f} GB allocated")
 
     def encode_prompt(self, prompt: str, negative_prompt: str = ""):
         p = self.pipe
+        if self.cpu_offload:
+            # with model cpu offload, diffusers decides where each module runs
+            device = getattr(p, "_execution_device", next(p.text_encoder.parameters()).device)
+        else:
+            # Encode in fp32 on the CPU: prompt encoding happens once per run, fp16 on a GPU
+            # without native fp16 support allocates far more than the weights, and fp16 on
+            # the CPU is extremely slow. Afterwards prepare_for_sampling() frees the encoders.
+            for name in ("text_encoder", "text_encoder_2", "text_encoder_3"):
+                m = getattr(p, name, None)
+                if m is not None and next(m.parameters()).dtype != torch.float32:
+                    m.float()
+            device = torch.device("cpu")
         emb, neg, pooled, neg_pooled = p.encode_prompt(
             prompt=prompt, prompt_2=None, prompt_3=None, negative_prompt=negative_prompt,
-            device=self.device, num_images_per_prompt=1, max_sequence_length=256)
+            device=device, num_images_per_prompt=1, max_sequence_length=256)
         return dict(prompt_embeds=emb, negative_prompt_embeds=neg, pooled=pooled, negative_pooled=neg_pooled)
 
     def velocity(self, latents, sigma, emb):
         p = self.pipe
-        inp = torch.cat([latents] * 2)
-        enc = torch.cat([emb["negative_prompt_embeds"], emb["prompt_embeds"]])
-        pooled = torch.cat([emb["negative_pooled"], emb["pooled"]])
+        inp = torch.cat([latents] * 2).to(self.dtype)   # latents are kept in fp32
+        enc = torch.cat([emb["negative_prompt_embeds"], emb["prompt_embeds"]]).to(inp.dtype)
+        pooled = torch.cat([emb["negative_pooled"], emb["pooled"]]).to(inp.dtype)
         t = (sigma * 1000.0).expand(inp.shape[0]).to(inp.dtype)
         pred = p.transformer(hidden_states=inp, timestep=t, encoder_hidden_states=enc,
                              pooled_projections=pooled, return_dict=False)[0]

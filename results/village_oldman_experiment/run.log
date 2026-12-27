@@ -1,0 +1,9 @@
+[ok] prompts encoded
+step 1/28  sigma=1.000
+step 5/28  sigma=0.857
+step 9/28  sigma=0.714
+step 13/28  sigma=0.571
+step 17/28  sigma=0.429
+step 21/28  sigma=0.286
+step 25/28  sigma=0.143
+done in 442.8s -> results/village_oldman_experiment/canvas.png

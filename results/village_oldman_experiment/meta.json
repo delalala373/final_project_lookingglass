@@ -1,0 +1,22 @@
+{
+  "prompt1": "an oil painting of a snowy mountain village",
+  "prompt2": "an oil painting of an old man",
+  "view": "cylindrical_mirror",
+  "model": "stabilityai/stable-diffusion-3.5-medium",
+  "out": "results/village_oldman_experiment",
+  "size": 1024,
+  "steps": 28,
+  "guidance": 4.5,
+  "seed": 0,
+  "levels": 5,
+  "alpha": 0.5,
+  "no_pyramid": false,
+  "no_lpw": false,
+  "no_correction": false,
+  "time_travel": 0,
+  "cpu_offload": true,
+  "dtype": "bf16",
+  "save_intermediate": false,
+  "seconds": 442.8,
+  "seconds_per_step": 15.81
+}
